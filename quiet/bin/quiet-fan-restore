@@ -1,0 +1,11 @@
+#!/bin/bash
+# ExecStopPost helper: independent restore if quiet-fand died uncleanly.
+. /var/lib/quiet-fan/bin/lq-common.sh
+d=$(lq_hold_dir) && echo 0 > "$d/hold"
+if [ -f "$LQ_SNAPSHOT" ]; then
+  orig=$(cat "$LQ_SNAPSHOT"); cur=$(lq_get_profile)
+  case "$cur" in low-power|balanced) [ -n "$orig" ] && lq_set_profile "$orig"; sleep 1;; esac
+  case "$(lq_get_profile)" in low-power|balanced) lq_log "WARN restore not verified";; *) rm -f "$LQ_SNAPSHOT";; esac
+fi
+lq_log "stop-post restore done, profile=$(lq_get_profile)"
+exit 0

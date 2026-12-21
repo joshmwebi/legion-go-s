@@ -1,0 +1,21 @@
+# ~/.config/quiet-fan.conf  (read every 2 s; watts clamped to 8..22)
+ENABLE=1        # 0 = all games run stock (Custom mode, Steam TDP slider)
+WATTS=20        # max held APU power for games (SPL=SPPT), FPPT = held+5
+HOT=78          # Tctl degC: switch to the Balanced fan table
+COOL=70         # Tctl degC: back to Quiet after 30 s at or below
+BOARD_HOT=66    # EC board sensor (acpitz, hot trip 71) degC: also triggers Balanced
+
+# Auto-wattage: per game, step down while GPU and busiest CPU core have slack
+# under the frame cap, step up fast when either is maxed. Learned per AppId in
+# /var/lib/quiet-fan/learned/<appid> (delete a file to relearn that game).
+AUTO=1          # 0 = always hold WATTS
+MIN_WATTS=10    # never go below this
+
+# Power source (plugged-in source wattage isn't reported, so it's inferred):
+#   charging = battery actually charging    -> CHARGE_CAP (charge heat)
+#   full     = plugged in, battery full     -> no cap
+#   weak     = plugged in but still draining -> treated like battery
+#   battery  = unplugged                     -> battery caps below
+CHARGE_CAP=18
+LOW_BATT=25; LOW_BATT_WATTS=15     # at or below 25 % battery
+CRIT_BATT=10; CRIT_BATT_WATTS=12   # at or below 10 % battery

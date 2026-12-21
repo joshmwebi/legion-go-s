@@ -1,0 +1,9 @@
+#!/bin/bash
+# Boot loader for lgofan: load only a build made for the running kernel.
+K=$(uname -r)
+M=/var/lib/quiet-fan/modules/$K/lgofan.ko
+if [ ! -f "$M" ]; then echo "lgofan: no build for $K, stock behaviour"; exit 0; fi
+if [ "$(modinfo -F vermagic "$M" | cut -d' ' -f1)" != "$K" ]; then echo "lgofan: vermagic mismatch for $K, stock behaviour"; exit 0; fi
+grep -q '^lgofan ' /proc/modules && { echo "lgofan: already loaded"; exit 0; }
+grep -q '^lgofan_probe ' /proc/modules && rmmod lgofan_probe
+insmod "$M" && echo "lgofan: loaded for $K"

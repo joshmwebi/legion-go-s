@@ -1,0 +1,14 @@
+[Unit]
+Description=Quiet fan for games: firmware Quiet fan table with APU power held via lgofan
+After=lgofan-load.service
+Wants=lgofan-load.service
+
+[Service]
+Type=simple
+ExecStart=/var/lib/quiet-fan/bin/quiet-fand
+ExecStopPost=/var/lib/quiet-fan/bin/quiet-fan-restore
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

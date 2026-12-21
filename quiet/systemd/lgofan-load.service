@@ -1,0 +1,11 @@
+[Unit]
+Description=Load lgofan power-hold driver (Legion Go S quiet mode) if built for this kernel
+After=systemd-modules-load.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/var/lib/quiet-fan/bin/lgofan-load
+
+[Install]
+WantedBy=multi-user.target

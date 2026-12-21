@@ -1,0 +1,264 @@
+#!/bin/bash
+# Root daemon: keep the firmware Quiet fan table on at all times (menus and
+# games). While a Steam game runs, hold APU power via lgofan. Thermal
+# hysteresis to Balanced in both states. One serialized loop.
+# Spec: docs/quiet-fan-spec.md
+set -u
+. /var/lib/quiet-fan/bin/lq-common.sh
+
+K=$(dirname "$(grep -l k10temp /sys/class/hwmon/hwmon*/name | head -1)")/temp1_input
+BOARD=/sys/class/thermal/thermal_zone0/temp      # EC SEN1 board sensor (acpitz, hot trip 71)
+ACAD=/sys/class/power_supply/ACAD/online
+BAT=/sys/class/power_supply/BAT0
+GPU=$(ls /sys/class/drm/card*/device/gpu_busy_percent 2>/dev/null | head -1)
+LEARN=/var/lib/quiet-fan/learned            # per-AppId learned watts
+TICK=2; RENEW=10; SETTLE=6; REASSERT_GAP=60
+WINDOW=10; WARMUP=30; DOWN_GAP=30           # auto-wattage timing (s)
+CPU_HI=85                                   # busiest thread % = CPU-bound -> more watts
+FPS_LO_PCT=97; FPS_OK_PCT=99; BAD_HOLD=600  # fps vs target; wattage that failed is avoided 10 min
+WEAK_UW=3000000                             # plugged in but battery draining > 3 W = weak source
+
+mkdir -p "$LQ_RUN" "$LEARN"; chmod 0755 "$LQ_RUN"
+
+now() { cut -d' ' -f1 /proc/uptime | cut -d. -f1; }   # monotonic seconds
+temp_c() { local v; v=$(cat "$1" 2>/dev/null) || return 1; [ -n "$v" ] && echo $((v / 1000)); }
+hold() { local d; d=$(lq_hold_dir) && echo "$1" > "$d/hold" 2>/dev/null; }
+
+# Power source -> ps_new: charging | full | weak | battery  (+ batt_pct)
+power_state() {
+  local ac st pw
+  ac=$(cat "$ACAD" 2>/dev/null); st=$(cat "$BAT/status" 2>/dev/null)
+  pw=$(cat "$BAT/power_now" 2>/dev/null); batt_pct=$(cat "$BAT/capacity" 2>/dev/null)
+  case "$pw" in ''|*[!0-9]*) pw=0;; esac; case "$batt_pct" in ''|*[!0-9]*) batt_pct=100;; esac
+  if [ "$ac" = 1 ]; then
+    if [ "$st" = Charging ]; then ps_new=charging
+    elif [ "$st" = Discharging ] && [ "$pw" -gt $WEAK_UW ]; then ps_new=weak
+    else ps_new=full; fi
+  else ps_new=battery; fi
+}
+power_cap() {   # $1 state -> max watts allowed by the power source
+  case "$1" in
+    charging) echo "$CHARGE_CAP";;
+    weak|battery)
+      if [ "$batt_pct" -le "$CRIT_BATT" ]; then echo "$CRIT_BATT_WATTS"
+      elif [ "$batt_pct" -le "$LOW_BATT" ]; then echo "$LOW_BATT_WATTS"
+      else echo 22; fi;;
+    *) echo 22;;
+  esac
+}
+
+# Busiest single thread on the system, % of one core, since the previous call.
+# A thread pinned at ~100 % = CPU-bound, however it migrates. System-wide
+# because launchers (e.g. Longshot's) can start the game outside the reaper
+# tree; a false "busy" only ever raises watts.
+thread_max_busy() {
+  local files=(/proc/[0-9]*/task/*/stat)
+  awk -v st="$LQ_RUN/thrstat" -v up="$(cut -d' ' -f1 /proc/uptime)" -v hz="$(getconf CLK_TCK)" '
+    BEGIN { if ((getline l < st) > 0) { split(l, a, " "); pup = a[2] }
+            while ((getline l < st) > 0) { split(l, a, " "); pv[a[1]] = a[2] } close(st)
+            print "UP", up > (st ".new") }
+    FNR == 1 { s = $0; sub(/^.*\) /, "", s); split(s, f, " "); split(FILENAME, q, "/"); tid = q[5]
+      tk = f[12] + f[13]; print tid, tk > (st ".new")
+      if (pup != "" && (tid in pv) && up > pup) { b = 100 * (tk - pv[tid]) / (hz * (up - pup)); if (b > m) m = b } }
+    END { close(st ".new"); system("mv -f " st ".new " st); if (m > 100) m = 100; printf "%d\n", m }' "${files[@]}" 2>/dev/null || echo 0
+}
+gpu_busy() { local v; v=$(cat "$GPU" 2>/dev/null); case "$v" in ''|*[!0-9]*) echo 0;; *) echo "$v";; esac; }
+
+# Real fps: gamescope writes "fps=N" / "focus=X" to its stats pipe (nothing
+# else reads it; mangoapp uses a message queue). A background reader keeps the
+# latest "uptime fps focus" in $FPSF. $LQ_RUN/fps.test (root-only) overrides it.
+FPSF=$LQ_RUN/fps
+fps_reader() {
+  local l focus=? p
+  while :; do
+    p=/run/user/$LQ_UID/gamescope-stats/stats.pipe
+    if [ -p "$p" ]; then
+      while IFS= read -r l; do
+        case "$l" in
+          focus=*) focus=${l#focus=};;
+          fps=*) l=${l#fps=}; printf '%s %s %s\n' "$(now)" "${l%%.*}" "$focus" > "$FPSF.tmp" && mv -f "$FPSF.tmp" "$FPSF";;
+        esac
+      done < "$p"
+    fi
+    sleep 2
+  done
+}
+fps_now() {   # -> "fps" if a fresh in-game sample exists, else nothing
+  local f=$FPSF ts v fo; [ -f "$LQ_RUN/fps.test" ] && f=$LQ_RUN/fps.test
+  read -r ts v fo < "$f" 2>/dev/null || return 1
+  [ "$fo" = steam ] && return 1
+  case "$ts$v" in ''|*[!0-9]*) return 1;; esac
+  [ $(( $(now) - ts )) -le 8 ] || [ "$f" = "$LQ_RUN/fps.test" ] || return 1
+  echo "$v"
+}
+fps_target() {   # Steam frame limit (GAMESCOPE_FPS_LIMIT), else refresh rate
+  local o lim ref
+  o=$(setpriv --reuid=$LQ_UID --regid=$LQ_UID --init-groups env HOME=/home/deck DISPLAY=:0 \
+      xprop -root GAMESCOPE_FPS_LIMIT GAMESCOPE_DISPLAY_REFRESH_RATE_FEEDBACK 2>/dev/null)
+  lim=$(echo "$o" | sed -n 's/^GAMESCOPE_FPS_LIMIT(CARDINAL) = \([0-9]*\).*/\1/p')
+  ref=$(echo "$o" | sed -n 's/^GAMESCOPE_DISPLAY_REFRESH_RATE_FEEDBACK(CARDINAL) = \([0-9]*\).*/\1/p')
+  if [ -n "$lim" ] && [ "$lim" -gt 0 ]; then echo "$lim"; elif [ -n "$ref" ] && [ "$ref" -gt 0 ]; then echo "$ref"; else echo 60; fi
+}
+
+# Learned watts: 90th percentile of what the game ran at after warm-up.
+learn_save() {
+  [ -z "$aid" ] && return; local w tot=0 acc=0 need
+  for w in $(seq 8 22); do tot=$((tot + ${hist[$w]:-0})); done
+  [ $tot -lt 6 ] && return             # under a minute of data: keep the old value
+  need=$(( (tot + 9) / 10 ))
+  for w in $(seq 22 -1 8); do acc=$((acc + ${hist[$w]:-0})); [ $acc -ge $need ] && break; done
+  echo "$w" > "$LEARN/$aid.tmp" && mv -f "$LEARN/$aid.tmp" "$LEARN/$aid"
+}
+learn_load() {   # $1 AppId -> starting watts
+  local v=; [ -n "$1" ] && [ -r "$LEARN/$1" ] && v=$(cat "$LEARN/$1")
+  case "$v" in ''|*[!0-9]*) v=$WATTS;; esac
+  [ "$v" -gt "$WATTS" ] && v=$WATTS; [ "$v" -lt "$MIN_WATTS" ] && v=$MIN_WATTS
+  echo "$v"
+}
+write_state() {
+  printf 'game=%s appid=%s auto=%s base=%s held=%s source=%s batt=%s fps=%s target=%s gpu=%s cpu=%s tctl=%s mode=%s\n' \
+    "${game:+yes}" "${aid:-}" "$AUTO" "${auto_w:-}" "$cur_w" "$psrc" "$batt_pct" "${last_fps:-}" "$target" "${last_gpu:-}" "${last_cpu:-}" "${t:-}" "$mode" \
+    > "$LQ_RUN/state.tmp" && mv -f "$LQ_RUN/state.tmp" "$LQ_RUN/state"
+}
+
+take_over() {     # snapshot the stock profile once, then go Quiet
+  local orig
+  if [ ! -f "$LQ_SNAPSHOT" ]; then
+    orig=$(lq_get_profile); case "$orig" in low-power|balanced|'') orig=custom;; esac
+    printf '%s\n' "$orig" > "$LQ_SNAPSHOT.tmp" && mv -f "$LQ_SNAPSHOT.tmp" "$LQ_SNAPSHOT"
+  fi
+  lq_set_profile low-power; mode=low-power; last_assert=$(now)
+  sleep 1; hold q   # menus: firmware Quiet limits (10/10/20 W), never a leftover game limit
+}
+give_back() {     # $1 reason: full stock restore (service stop, ENABLE=0)
+  local orig cur; hold 0
+  orig=custom; [ -f "$LQ_SNAPSHOT" ] && orig=$(cat "$LQ_SNAPSHOT")
+  cur=$(lq_get_profile)
+  case "$cur" in low-power|balanced) lq_set_profile "$orig"; sleep 1;; esac
+  case "$(lq_get_profile)" in low-power|balanced) lq_log "WARN restore not verified";; *) rm -f "$LQ_SNAPSHOT";; esac
+  lq_log "stock restored ($1), profile=$(lq_get_profile)"
+}
+
+active=0; game=; gseen=0; gstart=0; mode=; cool_since=; last_renew=0; cur_w=0; emerg=0
+passive_game=; last_assert=0; fault=
+aid=; auto_w=; win_start=0; win_n=0; win_gpu=0; win_cpu=0; last_change=0; last_save=0
+win_fps=0; win_fn=0; target=60; bad_w=0; bad_until=0; last_fps=
+psrc=; batt_pct=100; last_gpu=; last_cpu=; t=; declare -a hist
+fps_reader & FPS_PID=$!
+trap 'kill $FPS_PID 2>/dev/null; give_back "service stop"; exit 0' TERM INT
+lq_log "started (kernel $(uname -r))"
+
+while :; do
+  sleep $TICK & wait $!
+  lq_load_conf; ts=$(now)
+
+  why=; [ "$ENABLE" != 1 ] && why="ENABLE=0"
+  lq_hold_dir >/dev/null || why="lgofan driver not loaded"
+  [ -n "$fault" ] && why=$fault
+  if [ -n "$why" ]; then
+    [ $active = 1 ] && { give_back "$why"; active=0; game=; }
+    continue
+  fi
+  if [ $active = 0 ]; then take_over; active=1; lq_log "quiet mode on (menus and games)"; continue; fi
+
+  # ---- game tracking -------------------------------------------------------
+  g=$(lq_game_session) || g=
+  if [ -n "$game" ] && [ "$g" != "$game" ]; then
+    [ "$AUTO" = 1 ] && learn_save
+    hold q; cur_w=0; game=; lq_log "game ended (app ${aid:-?}, learned $(cat "$LEARN/${aid:-none}" 2>/dev/null || echo -) W): back to menu quiet"
+    aid=; auto_w=
+  fi
+  if [ -z "$game" ] && [ -n "$g" ] && [ "$g" != "$passive_game" ]; then
+    [ $gseen = 0 ] && gseen=$ts
+    if [ $((ts - gseen)) -ge $SETTLE ]; then game=$g; gstart=$ts; gseen=0; last_renew=0; cur_w=0; emerg=0
+      aid=$(lq_game_appid "${g%% *}"); auto_w=$(learn_load "$aid"); hist=()
+      win_start=$ts; win_n=0; win_gpu=0; win_cpu=0; win_fps=0; win_fn=0; last_change=$ts; last_save=$ts; bad_w=0; bad_until=0
+      rm -f "$LQ_RUN/thrstat"; thread_max_busy >/dev/null
+      lq_log "game started (app ${aid:-?}): start ${auto_w} W (auto=$AUTO, max $WATTS, min $MIN_WATTS)"; fi
+  fi
+  if [ -z "$g" ]; then
+    gseen=0
+    if [ -n "$passive_game" ]; then passive_game=; mode=low-power; lq_set_profile low-power; last_assert=$ts; sleep 1; hold q; lq_log "stock game ended: back to menu quiet"; fi
+  fi
+
+  # ---- profile ownership -----------------------------------------------------
+  prof=$(lq_get_profile)
+  if [ -n "$prof" ] && [ "$prof" != "$mode" ]; then
+    if [ -n "$game" ] && [ $((ts - gstart)) -gt 20 ]; then
+      lq_log "profile changed to '$prof' mid-game; leaving this game stock"
+      hold 0; passive_game=$game; game=; mode=$prof; continue
+    fi
+    if [ -z "$game" ] && [ -n "$passive_game" ]; then mode=$prof; continue; fi   # honoured game still running
+    if [ $((ts - last_assert)) -ge $REASSERT_GAP ] || [ -n "$game" ]; then
+      lq_log "profile is '$prof' (Steam/user); re-asserting $mode"; lq_set_profile "$mode"; last_assert=$ts; [ -z "$game" ] && { sleep 1; hold q; }
+    fi
+    continue
+  fi
+  if [ -n "$passive_game" ]; then continue; fi
+
+  # ---- thermal hysteresis --------------------------------------------------------
+  t=$(temp_c "$K") || t=
+  b=$(temp_c "$BOARD") || b=
+  if [ -z "$t" ]; then fault="Tctl unreadable"; continue; fi
+  hot=0; [ "$t" -ge "$HOT" ] && hot=1; [ -n "$b" ] && [ "$b" -ge "$BOARD_HOT" ] && hot=1
+  if [ $hot = 1 ]; then
+    cool_since=
+    if [ "$mode" = low-power ]; then mode=balanced; lq_set_profile balanced; last_assert=$ts; last_renew=0; lq_log "hot (Tctl $t, board ${b:-?}) -> balanced"; fi
+  elif [ "$mode" = balanced ]; then
+    if [ "$t" -le "$COOL" ] && { [ -z "$b" ] || [ "$b" -lt $((BOARD_HOT - 4)) ]; }; then
+      [ -z "$cool_since" ] && cool_since=$ts
+      if [ $((ts - cool_since)) -ge 30 ]; then mode=low-power; lq_set_profile low-power; last_assert=$ts; cool_since=; last_renew=0; lq_log "cooled (Tctl $t) -> quiet"; fi
+    else cool_since=; fi
+  fi
+
+  # ---- power hold (games only; menus use the firmware Quiet limits) ---------------
+  power_state
+  if [ "$ps_new" != "$psrc" ]; then lq_log "power source: $ps_new (battery $batt_pct%)"; psrc=$ps_new; fi
+  if [ -z "$game" ]; then write_state; continue; fi
+
+  # ---- auto-wattage: real fps vs Steam's frame limit ---------------------------
+  [ -z "$auto_w" ] && auto_w=$WATTS
+  [ "$auto_w" -gt "$WATTS" ] && auto_w=$WATTS; [ "$auto_w" -lt "$MIN_WATTS" ] && auto_w=$MIN_WATTS
+  base=$WATTS; [ "$AUTO" = 1 ] && base=$auto_w
+  pcap=$(power_cap "$psrc")
+  if [ "$t" -ge 88 ]; then emerg=1; elif [ "$t" -lt 80 ]; then emerg=0; fi
+  w=$base; [ "$w" -gt "$pcap" ] && w=$pcap; [ $emerg = 1 ] && [ "$w" -gt 15 ] && w=15
+  capped=0; [ "$w" -lt "$base" ] && capped=1
+
+  last_gpu=$(gpu_busy); last_cpu=$(thread_max_busy); last_fps=$(fps_now) || last_fps=
+  win_n=$((win_n + 1)); win_gpu=$((win_gpu + last_gpu)); win_cpu=$((win_cpu + last_cpu))
+  [ -n "$last_fps" ] && { win_fps=$((win_fps + last_fps)); win_fn=$((win_fn + 1)); }
+  if [ "$AUTO" = 1 ] && [ $((ts - win_start)) -ge $WINDOW ]; then
+    ga=$((win_gpu / win_n)); ca=$((win_cpu / win_n)); fa=
+    [ $win_fn -ge 3 ] && fa=$((win_fps / win_fn))
+    target=$(fps_target); lo=$((target * FPS_LO_PCT / 100)); ok=$((target * FPS_OK_PCT / 100))
+    if [ $((ts - gstart)) -ge $WARMUP ] && [ $capped = 0 ] && [ "$mode" = low-power ]; then
+      hist[$auto_w]=$(( ${hist[$auto_w]:-0} + 1 ))
+      if { [ -n "$fa" ] && [ "$fa" -lt "$lo" ]; } || [ $ca -ge $CPU_HI ]; then
+        if [ "$auto_w" -lt "$WATTS" ]; then
+          bad_w=$auto_w; bad_until=$((ts + BAD_HOLD))
+          auto_w=$((auto_w + 2)); [ "$auto_w" -gt "$WATTS" ] && auto_w=$WATTS; last_change=$ts
+          lq_log "auto: fps ${fa:-?}/$target (gpu $ga%, thread $ca%) -> up to $auto_w W, avoid ${bad_w} W for ${BAD_HOLD}s"
+        fi
+      elif [ -n "$fa" ] && [ "$fa" -ge "$ok" ] && [ $((ts - last_change)) -ge $DOWN_GAP ]; then
+        nw=$((auto_w - 1))
+        if [ "$nw" -ge "$MIN_WATTS" ] && { [ "$nw" -gt "$bad_w" ] || [ "$ts" -ge "$bad_until" ]; }; then
+          auto_w=$nw; last_change=$ts
+          lq_log "auto: fps $fa/$target holding (gpu $ga%, thread $ca%) -> down to $auto_w W"
+        fi
+      fi
+    fi
+    win_start=$ts; win_n=0; win_gpu=0; win_cpu=0; win_fps=0; win_fn=0
+    if [ $((ts - last_save)) -ge 60 ]; then learn_save; last_save=$ts; fi
+    base=$auto_w; w=$base; [ "$w" -gt "$pcap" ] && w=$pcap; [ $emerg = 1 ] && [ "$w" -gt 15 ] && w=15
+  fi
+
+  if [ "$w" != "$cur_w" ] || [ $((ts - last_renew)) -ge $RENEW ]; then
+    f=$((w + 5)); [ $f -gt 27 ] && f=27
+    if hold "$w $w $f"; then
+      [ "$w" != "$cur_w" ] && lq_log "hold ${w}/${w}/${f} W (base $base, source $psrc cap $pcap, Tctl $t, board ${b:-?}, mode $mode)"
+      cur_w=$w; last_renew=$ts
+    else fault="hold write failed"; fi
+  fi
+  write_state
+done
