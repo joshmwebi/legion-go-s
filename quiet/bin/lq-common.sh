@@ -14,8 +14,8 @@ lq_busctl() {
     env DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$LQ_UID/bus XDG_RUNTIME_DIR=/run/user/$LQ_UID busctl --user "$@"
 }
 lq_get_profile() {   # gamezone handler, read directly (no D-Bus per tick)
-  local p; for p in /sys/class/platform-profile/platform-profile-*; do
-    [ "$(cat "$p/name" 2>/dev/null)" = lenovo-wmi-gamezone ] && { cat "$p/profile"; return; }; done
+  local p n; for p in /sys/class/platform-profile/platform-profile-*; do
+    n=; read -r n < "$p/name"; [ "$n" = lenovo-wmi-gamezone ] && { read -r n < "$p/profile"; echo "$n"; return; }; done 2>/dev/null
 }
 lq_set_profile() {
   lq_busctl set-property com.steampowered.SteamOSManager1 /com/steampowered/SteamOSManager1 \
@@ -40,13 +40,13 @@ lq_int() {   # lq_int VAR default min max: force VAR to an integer in range
 }
 
 lq_load_conf() {
-  ENABLE=1; WATTS=20; HOT=78; COOL=70; BOARD_HOT=66; CHARGE_CAP=18
+  ENABLE=1; WATTS=20; HOT=78; COOL=70; BOARD_HOT=66; CHARGE_CAP=20
   AUTO=1; MIN_WATTS=10; LOW_BATT=25; LOW_BATT_WATTS=15; CRIT_BATT=10; CRIT_BATT_WATTS=12
   # shellcheck disable=SC1090
   [ -r "$LQ_CONF" ] && . "$LQ_CONF"
   lq_int WATTS 20 8 22
   lq_int MIN_WATTS 10 8 "$WATTS"
-  lq_int CHARGE_CAP 18 8 22
+  lq_int CHARGE_CAP 20 8 22
   lq_int LOW_BATT 25 0 100;  lq_int LOW_BATT_WATTS 15 8 22
   lq_int CRIT_BATT 10 0 100; lq_int CRIT_BATT_WATTS 12 8 22
   lq_int AUTO 1 0 1

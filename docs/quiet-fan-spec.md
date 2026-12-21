@@ -108,3 +108,30 @@ Battery rules: LOW_BATT_WATTS (15) at or below 25 %, CRIT_BATT_WATTS (12) at or 
 The Longshot learned value from v2 (16 W) was deleted.
 
 **Gotcha:** `lq_game_session` picks the oldest reaper, so a fake game started during real play is ignored, and fake fps then affects the real game.
+
+## v3.1: unattended tests on real Longshot (2026-12-20 evening)
+
+One Longshot scene, left on screen, on the charger. Scripts: `quiet/test/`.
+
+| Held power | fps | Tctl | Fan |
+|---|---|---|---|
+| 20 W | 59.5-60.0 | 61-69 C | ~2,400 rpm |
+| 18 W | 57.9 | 61 C | ~2,400 rpm |
+| 16 W | 54.0 | 58 C | ~2,400 rpm |
+| 15 W | 51.0 | 57 C | ~2,400 rpm |
+| 14 W | 48.0 | 56 C | ~2,400 rpm |
+| 12 W | 39.0 | 53 C | ~2,400 rpm |
+| 10 W | 29.2 | 50 C | ~2,400 rpm |
+
+(13 W gave 44 fps. Its mean rpm was spoiled by what looks like one 65535 sensor glitch.) The need varies by scene: earlier the same day auto held 60 fps at 15-17 W on battery.
+
+**Fixed**
+- Auto never ran while charging, because the source cap counted as "capped". It now works below that cap, and doesn't learn from a cap lower than WATTS.
+- After sleep or a stall (> 10 s gap), stale fps samples are dropped and warm-up restarts.
+- fps is kept in tenths. Step-up is now below 98% of target, +4 W when below 85%.
+- Daemon CPU cut from ~8% to 1.7% of a core (thread scan once per 10 s window, bash builtins instead of forks).
+- CHARGE_CAP 18 -> 20 W: 18 W cost ~2 fps for no less noise. At 20 W while charging the board sensor levelled at 65 C for 20 min without reaching BOARD_HOT (66).
+
+**Passed:** frozen daemon (dead-man released power), `kill -9` (stock restored, then takeover), ENABLE=0/1, 34 min at 20 W, config restored after each test.
+
+**Open:** only 1 C of margin on the board sensor while charging, so a warm room or a faster charger may trigger the louder Balanced fan. Other games are untested.

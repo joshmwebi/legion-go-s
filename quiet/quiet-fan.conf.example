@@ -16,6 +16,6 @@ MIN_WATTS=10    # never go below this
 #   full     = plugged in, battery full     -> no cap
 #   weak     = plugged in but still draining -> treated like battery
 #   battery  = unplugged                     -> battery caps below
-CHARGE_CAP=18
+CHARGE_CAP=20
 LOW_BATT=25; LOW_BATT_WATTS=15     # at or below 25 % battery
 CRIT_BATT=10; CRIT_BATT_WATTS=12   # at or below 10 % battery

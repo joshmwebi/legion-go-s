@@ -15,20 +15,26 @@ LEARN=/var/lib/quiet-fan/learned            # per-AppId learned watts
 TICK=2; RENEW=10; SETTLE=6; REASSERT_GAP=60
 WINDOW=10; WARMUP=30; DOWN_GAP=30           # auto-wattage timing (s)
 CPU_HI=85                                   # busiest thread % = CPU-bound -> more watts
-FPS_LO_PCT=97; FPS_OK_PCT=99; BAD_HOLD=600  # fps vs target; wattage that failed is avoided 10 min
+FPS_LO_PCT=98; FPS_OK_PCT=99; BAD_HOLD=600  # fps vs target; wattage that failed is avoided 10 min
 WEAK_UW=3000000                             # plugged in but battery draining > 3 W = weak source
 
 mkdir -p "$LQ_RUN" "$LEARN"; chmod 0755 "$LQ_RUN"
 
-now() { cut -d' ' -f1 /proc/uptime | cut -d. -f1; }   # monotonic seconds
-temp_c() { local v; v=$(cat "$1" 2>/dev/null) || return 1; [ -n "$v" ] && echo $((v / 1000)); }
+rd() { local _v=; read -r _v < "$2"; printf -v "$1" '%s' "$_v"; } 2>/dev/null   # rd VAR FILE, no fork
+now() { local u; rd u /proc/uptime; echo "${u%%.*}"; }   # monotonic seconds
+temp_c() { local v; rd v "$1"; [ -n "$v" ] && echo $((v / 1000)); }
 hold() { local d; d=$(lq_hold_dir) && echo "$1" > "$d/hold" 2>/dev/null; }
+
+game_alive() {    # tracked reaper still running (same pid and start time)?
+  [ -n "$game" ] || return 1
+  local st f; rd st "/proc/${game%% *}/stat"; read -ra f <<< "${st##*) }"
+  [ "${f[19]:-}" = "${game##* }" ]
+}
 
 # Power source -> ps_new: charging | full | weak | battery  (+ batt_pct)
 power_state() {
   local ac st pw
-  ac=$(cat "$ACAD" 2>/dev/null); st=$(cat "$BAT/status" 2>/dev/null)
-  pw=$(cat "$BAT/power_now" 2>/dev/null); batt_pct=$(cat "$BAT/capacity" 2>/dev/null)
+  rd ac "$ACAD"; rd st "$BAT/status"; rd pw "$BAT/power_now"; rd batt_pct "$BAT/capacity"
   case "$pw" in ''|*[!0-9]*) pw=0;; esac; case "$batt_pct" in ''|*[!0-9]*) batt_pct=100;; esac
   if [ "$ac" = 1 ]; then
     if [ "$st" = Charging ]; then ps_new=charging
@@ -62,12 +68,13 @@ thread_max_busy() {
       if (pup != "" && (tid in pv) && up > pup) { b = 100 * (tk - pv[tid]) / (hz * (up - pup)); if (b > m) m = b } }
     END { close(st ".new"); system("mv -f " st ".new " st); if (m > 100) m = 100; printf "%d\n", m }' "${files[@]}" 2>/dev/null || echo 0
 }
-gpu_busy() { local v; v=$(cat "$GPU" 2>/dev/null); case "$v" in ''|*[!0-9]*) echo 0;; *) echo "$v";; esac; }
+gpu_busy() { local v; rd v "$GPU"; case "$v" in ''|*[!0-9]*) echo 0;; *) echo "$v";; esac; }
 
 # Real fps: gamescope writes "fps=N" / "focus=X" to its stats pipe (nothing
 # else reads it; mangoapp uses a message queue). A background reader keeps the
 # latest "uptime fps focus" in $FPSF. $LQ_RUN/fps.test (root-only) overrides it.
-FPSF=$LQ_RUN/fps
+FPSF=$LQ_RUN/fps                            # fps in tenths (598 = 59.8)
+fps10() { local d=0; case "$1" in *.*) d=${1#*.}; d=${d:0:1};; esac; echo "${1%%.*}$d"; }
 fps_reader() {
   local l focus=? p
   while :; do
@@ -76,7 +83,7 @@ fps_reader() {
       while IFS= read -r l; do
         case "$l" in
           focus=*) focus=${l#focus=};;
-          fps=*) l=${l#fps=}; printf '%s %s %s\n' "$(now)" "${l%%.*}" "$focus" > "$FPSF.tmp" && mv -f "$FPSF.tmp" "$FPSF";;
+          fps=*) l=${l#fps=}; printf '%s %s %s\n' "$(now)" "$(fps10 "$l")" "$focus" > "$FPSF.tmp" && mv -f "$FPSF.tmp" "$FPSF";;
         esac
       done < "$p"
     fi
@@ -117,7 +124,7 @@ learn_load() {   # $1 AppId -> starting watts
 }
 write_state() {
   printf 'game=%s appid=%s auto=%s base=%s held=%s source=%s batt=%s fps=%s target=%s gpu=%s cpu=%s tctl=%s mode=%s\n' \
-    "${game:+yes}" "${aid:-}" "$AUTO" "${auto_w:-}" "$cur_w" "$psrc" "$batt_pct" "${last_fps:-}" "$target" "${last_gpu:-}" "${last_cpu:-}" "${t:-}" "$mode" \
+    "${game:+yes}" "${aid:-}" "$AUTO" "${auto_w:-}" "$cur_w" "$psrc" "$batt_pct" "${last_fps:+$((last_fps / 10)).$((last_fps % 10))}" "$target" "${last_gpu:-}" "${last_cpu:-}" "${t:-}" "$mode" \
     > "$LQ_RUN/state.tmp" && mv -f "$LQ_RUN/state.tmp" "$LQ_RUN/state"
 }
 
@@ -141,8 +148,8 @@ give_back() {     # $1 reason: full stock restore (service stop, ENABLE=0)
 
 active=0; game=; gseen=0; gstart=0; mode=; cool_since=; last_renew=0; cur_w=0; emerg=0
 passive_game=; last_assert=0; fault=
-aid=; auto_w=; win_start=0; win_n=0; win_gpu=0; win_cpu=0; last_change=0; last_save=0
-win_fps=0; win_fn=0; target=60; bad_w=0; bad_until=0; last_fps=
+aid=; auto_w=; win_start=0; win_n=0; win_gpu=0; last_change=0; last_save=0
+win_fps=0; win_fn=0; target=60; bad_w=0; bad_until=0; last_fps=; prev_ts=$(now)
 psrc=; batt_pct=100; last_gpu=; last_cpu=; t=; declare -a hist
 fps_reader & FPS_PID=$!
 trap 'kill $FPS_PID 2>/dev/null; give_back "service stop"; exit 0' TERM INT
@@ -151,6 +158,12 @@ lq_log "started (kernel $(uname -r))"
 while :; do
   sleep $TICK & wait $!
   lq_load_conf; ts=$(now)
+  if [ $((ts - prev_ts)) -gt 10 ] && [ -n "$game" ]; then   # slept or stalled: old samples are void
+    lq_log "resumed after $((ts - prev_ts)) s: warming up again"
+    gstart=$ts; last_change=$ts; last_renew=0
+    win_start=$ts; win_n=0; win_gpu=0; win_fps=0; win_fn=0; thread_max_busy >/dev/null
+  fi
+  prev_ts=$ts
 
   why=; [ "$ENABLE" != 1 ] && why="ENABLE=0"
   lq_hold_dir >/dev/null || why="lgofan driver not loaded"
@@ -162,7 +175,7 @@ while :; do
   if [ $active = 0 ]; then take_over; active=1; lq_log "quiet mode on (menus and games)"; continue; fi
 
   # ---- game tracking -------------------------------------------------------
-  g=$(lq_game_session) || g=
+  if game_alive; then g=$game; else g=$(lq_game_session) || g=; fi
   if [ -n "$game" ] && [ "$g" != "$game" ]; then
     [ "$AUTO" = 1 ] && learn_save
     hold q; cur_w=0; game=; lq_log "game ended (app ${aid:-?}, learned $(cat "$LEARN/${aid:-none}" 2>/dev/null || echo -) W): back to menu quiet"
@@ -172,7 +185,7 @@ while :; do
     [ $gseen = 0 ] && gseen=$ts
     if [ $((ts - gseen)) -ge $SETTLE ]; then game=$g; gstart=$ts; gseen=0; last_renew=0; cur_w=0; emerg=0
       aid=$(lq_game_appid "${g%% *}"); auto_w=$(learn_load "$aid"); hist=()
-      win_start=$ts; win_n=0; win_gpu=0; win_cpu=0; win_fps=0; win_fn=0; last_change=$ts; last_save=$ts; bad_w=0; bad_until=0
+      win_start=$ts; win_n=0; win_gpu=0; win_fps=0; win_fn=0; last_change=$ts; last_save=$ts; bad_w=0; bad_until=0
       rm -f "$LQ_RUN/thrstat"; thread_max_busy >/dev/null
       lq_log "game started (app ${aid:-?}): start ${auto_w} W (auto=$AUTO, max $WATTS, min $MIN_WATTS)"; fi
   fi
@@ -218,37 +231,39 @@ while :; do
 
   # ---- auto-wattage: real fps vs Steam's frame limit ---------------------------
   [ -z "$auto_w" ] && auto_w=$WATTS
-  [ "$auto_w" -gt "$WATTS" ] && auto_w=$WATTS; [ "$auto_w" -lt "$MIN_WATTS" ] && auto_w=$MIN_WATTS
+  pcap=$(power_cap "$psrc"); ceil=$WATTS; [ "$ceil" -gt "$pcap" ] && ceil=$pcap   # auto works below the source cap
+  [ "$auto_w" -lt "$MIN_WATTS" ] && auto_w=$MIN_WATTS; [ "$auto_w" -gt "$ceil" ] && auto_w=$ceil
   base=$WATTS; [ "$AUTO" = 1 ] && base=$auto_w
-  pcap=$(power_cap "$psrc")
   if [ "$t" -ge 88 ]; then emerg=1; elif [ "$t" -lt 80 ]; then emerg=0; fi
   w=$base; [ "$w" -gt "$pcap" ] && w=$pcap; [ $emerg = 1 ] && [ "$w" -gt 15 ] && w=15
   capped=0; [ "$w" -lt "$base" ] && capped=1
 
-  last_gpu=$(gpu_busy); last_cpu=$(thread_max_busy); last_fps=$(fps_now) || last_fps=
-  win_n=$((win_n + 1)); win_gpu=$((win_gpu + last_gpu)); win_cpu=$((win_cpu + last_cpu))
+  last_gpu=$(gpu_busy); last_fps=$(fps_now) || last_fps=
+  win_n=$((win_n + 1)); win_gpu=$((win_gpu + last_gpu))
   [ -n "$last_fps" ] && { win_fps=$((win_fps + last_fps)); win_fn=$((win_fn + 1)); }
   if [ "$AUTO" = 1 ] && [ $((ts - win_start)) -ge $WINDOW ]; then
-    ga=$((win_gpu / win_n)); ca=$((win_cpu / win_n)); fa=
+    ga=$((win_gpu / win_n)); last_cpu=$(thread_max_busy); ca=$last_cpu; fa=   # thread scan is costly: once per window
     [ $win_fn -ge 3 ] && fa=$((win_fps / win_fn))
-    target=$(fps_target); lo=$((target * FPS_LO_PCT / 100)); ok=$((target * FPS_OK_PCT / 100))
+    target=$(fps_target); lo=$((target * FPS_LO_PCT / 10)); ok=$((target * FPS_OK_PCT / 10))   # tenths
     if [ $((ts - gstart)) -ge $WARMUP ] && [ $capped = 0 ] && [ "$mode" = low-power ]; then
-      hist[$auto_w]=$(( ${hist[$auto_w]:-0} + 1 ))
+      # at a source cap below WATTS the game may need more: don't learn from it
+      { [ "$auto_w" -lt "$ceil" ] || [ "$ceil" = "$WATTS" ]; } && hist[$auto_w]=$(( ${hist[$auto_w]:-0} + 1 ))
       if { [ -n "$fa" ] && [ "$fa" -lt "$lo" ]; } || [ $ca -ge $CPU_HI ]; then
-        if [ "$auto_w" -lt "$WATTS" ]; then
+        if [ "$auto_w" -lt "$ceil" ]; then
           bad_w=$auto_w; bad_until=$((ts + BAD_HOLD))
-          auto_w=$((auto_w + 2)); [ "$auto_w" -gt "$WATTS" ] && auto_w=$WATTS; last_change=$ts
-          lq_log "auto: fps ${fa:-?}/$target (gpu $ga%, thread $ca%) -> up to $auto_w W, avoid ${bad_w} W for ${BAD_HOLD}s"
+          step=2; [ -n "$fa" ] && [ "$fa" -lt $((target * 85 / 10)) ] && step=4   # far below: recover faster
+          auto_w=$((auto_w + step)); [ "$auto_w" -gt "$ceil" ] && auto_w=$ceil; last_change=$ts
+          lq_log "auto: fps ${fa:+$((fa / 10)).$((fa % 10))}/$target (gpu $ga%, thread $ca%) -> up to $auto_w W, avoid ${bad_w} W for ${BAD_HOLD}s"
         fi
       elif [ -n "$fa" ] && [ "$fa" -ge "$ok" ] && [ $((ts - last_change)) -ge $DOWN_GAP ]; then
         nw=$((auto_w - 1))
         if [ "$nw" -ge "$MIN_WATTS" ] && { [ "$nw" -gt "$bad_w" ] || [ "$ts" -ge "$bad_until" ]; }; then
           auto_w=$nw; last_change=$ts
-          lq_log "auto: fps $fa/$target holding (gpu $ga%, thread $ca%) -> down to $auto_w W"
+          lq_log "auto: fps $((fa / 10)).$((fa % 10))/$target holding (gpu $ga%, thread $ca%) -> down to $auto_w W"
         fi
       fi
     fi
-    win_start=$ts; win_n=0; win_gpu=0; win_cpu=0; win_fps=0; win_fn=0
+    win_start=$ts; win_n=0; win_gpu=0; win_fps=0; win_fn=0
     if [ $((ts - last_save)) -ge 60 ]; then learn_save; last_save=$ts; fi
     base=$auto_w; w=$base; [ "$w" -gt "$pcap" ] && w=$pcap; [ $emerg = 1 ] && [ "$w" -gt 15 ] && w=15
   fi
