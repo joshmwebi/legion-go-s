@@ -98,8 +98,9 @@ fps_now() {   # -> "fps" if a fresh in-game sample exists, else nothing
   [ $(( $(now) - ts )) -le 8 ] || [ "$f" = "$LQ_RUN/fps.test" ] || return 1
   echo "$v"
 }
-fps_target() {   # Steam frame limit (GAMESCOPE_FPS_LIMIT), else refresh rate
-  local o lim ref
+fps_target() {   # TARGET_<appid> in the config, else Steam frame limit (GAMESCOPE_FPS_LIMIT), else refresh rate
+  local o lim ref t="TARGET_$aid"
+  if [ -n "$aid" ]; then t=${!t:-}; case "$t" in ""|*[!0-9]*) ;; *) [ "$t" -ge 20 ] && [ "$t" -le 240 ] && { echo "$t"; return; };; esac; fi
   o=$(setpriv --reuid=$LQ_UID --regid=$LQ_UID --init-groups env HOME=/home/deck DISPLAY=:0 \
       xprop -root GAMESCOPE_FPS_LIMIT GAMESCOPE_DISPLAY_REFRESH_RATE_FEEDBACK 2>/dev/null)
   lim=$(echo "$o" | sed -n 's/^GAMESCOPE_FPS_LIMIT(CARDINAL) = \([0-9]*\).*/\1/p')
@@ -248,7 +249,7 @@ while :; do
     if [ $((ts - gstart)) -ge $WARMUP ] && [ $capped = 0 ] && [ "$mode" = low-power ]; then
       # at a source cap below WATTS the game may need more: don't learn from it
       { [ "$auto_w" -lt "$ceil" ] || [ "$ceil" = "$WATTS" ]; } && hist[$auto_w]=$(( ${hist[$auto_w]:-0} + 1 ))
-      if { [ -n "$fa" ] && [ "$fa" -lt "$lo" ]; } || [ $ca -ge $CPU_HI ]; then
+      if { [ -n "$fa" ] && [ "$fa" -lt "$lo" ]; } || { [ -z "$fa" ] && [ $ca -ge $CPU_HI ]; }; then   # busy thread only counts without an fps reading
         if [ "$auto_w" -lt "$ceil" ]; then
           bad_w=$auto_w; bad_until=$((ts + BAD_HOLD))
           step=2; [ -n "$fa" ] && [ "$fa" -lt $((target * 85 / 10)) ] && step=4   # far below: recover faster

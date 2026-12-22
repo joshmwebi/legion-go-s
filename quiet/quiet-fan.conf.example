@@ -19,3 +19,7 @@ MIN_WATTS=10    # never go below this
 CHARGE_CAP=20
 LOW_BATT=25; LOW_BATT_WATTS=15     # at or below 25 % battery
 CRIT_BATT=10; CRIT_BATT_WATTS=12   # at or below 10 % battery
+
+# Per-game fps target for auto-wattage, by Steam AppId. Use it when a game is
+# capped by its own limiter: Steam here only offers 15/30/60.
+# TARGET_1245620=40   # Elden Ring

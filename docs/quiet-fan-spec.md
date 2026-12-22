@@ -135,3 +135,10 @@ One Longshot scene, left on screen, on the charger. Scripts: `quiet/test/`.
 **Passed:** frozen daemon (dead-man released power), `kill -9` (stock restored, then takeover), ENABLE=0/1, 34 min at 20 W, config restored after each test.
 
 **Open:** only 1 C of margin on the board sensor while charging, so a warm room or a faster charger may trigger the louder Balanced fan. Other games are untested.
+
+## v3.2: per-game fps target (2026-12-21)
+
+- `TARGET_<appid>=N` in the config overrides the fps target. Needed because Steam on this build only offers 15/30/60, and setting `GAMESCOPE_FPS_LIMIT` to 40 by hand did not limit the game (VRR on).
+- A busy CPU thread now only triggers a step up when there is no fps reading. Elden Ring keeps a thread at 83-93% at any wattage, so the old rule would have pinned it at the ceiling.
+- Verified on Elden Ring (1245620, capped at 40 by `er-patcher -r 40`): auto settled at 16 W, ~39.8 fps, ~59 C, Quiet mode. Loading (Tctl 80-89 C) switches to Balanced for up to ~2 min.
+- Not re-tested on Longshot since the busy-thread change.
