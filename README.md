@@ -166,6 +166,30 @@ Check on it with `journalctl --user -u playtime-sync`. To stop syncing, run `sys
 - New hours may not show on a device until Steam restarts.
 - Streaming from another device can count twice: once for the streaming app and once for the game.
 
+### Adding a Windows PC
+
+[`playtime-sync/pc_tracker.py`](playtime-sync/pc_tracker.py) logs game time on a Windows PC, which can't run the plugin, and sends it to the hub. The hub adds it to every device on its next run.
+
+Steam games are picked up from Steam itself. Other games are matched by program name, from your own list plus anything Windows has marked as a game. It only reads the names of running programs and never opens a game's process. If the PC is streaming through Apollo, it skips that time, because Moonlight already counts it.
+
+You need Python 3 on the PC and an SSH key that lets it log in to the hub without a password.
+
+1. Save the script in `%LOCALAPPDATA%\playtime-pc`, with a `config.json` next to it:
+
+   ```json
+   {
+     "hub": ["<hub-host>"],
+     "games": { "Wow.exe": "World of Warcraft" },
+     "ignore": []
+   }
+   ```
+
+   To add time to a non-Steam game you already have on another device, use the same name here.
+
+2. In Task Scheduler, create a task that runs at log on. Set the program to your full `pythonw.exe` path and the argument to the script's full path. Turn off "Stop the task if it runs longer than".
+
+It writes what it does to `tracker.log` in the same folder. It has only been tested on one PC, and so far only with a simulated game.
+
 ## License
 
 [GPL-2.0](LICENSE)

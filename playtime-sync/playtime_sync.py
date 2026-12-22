@@ -14,7 +14,7 @@ Sleeping devices are skipped and catch up on a later run.
 Config (JSON): {"steam_id": "7656...", "devices": {"name": ["ssh alias", ...]}}
 An empty alias list means "this machine". Usage: playtime_sync.py [--dry-run]
 """
-import fcntl, json, os, subprocess, sys, tempfile, time
+import fcntl, glob, json, os, subprocess, sys, tempfile, time
 
 BASE = os.path.expanduser("~/.local/share/playtime-sync")
 
@@ -157,6 +157,18 @@ def main():
             online[dev] = {key(x) for x in r["rows"]}
             for x in r["rows"]:
                 store.setdefault(key(x), {"origin": dev, "row": x})
+
+    # Computers without the plugin drop {"rows": [...]} files here (see pc_tracker.py).
+    for f in sorted(glob.glob(f"{BASE}/inbox/*.json")):
+        dev = os.path.basename(f)[:-5]
+        try:
+            rows = json.load(open(f))["rows"]
+            for x in rows:
+                store.setdefault(key(x), {"origin": dev, "row": x})
+            print(f"{dev}: {len(rows)} sessions in inbox")
+        except (ValueError, KeyError, TypeError, IndexError) as e:
+            failed = True
+            print(f"{dev}: ERROR bad inbox file: {e!r}")
 
     if not dry:
         # Saved before anything is written out, so origins are never lost.
