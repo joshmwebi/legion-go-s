@@ -100,6 +100,72 @@ Then reboot, which also unloads the kernel module.
 
 Design notes and test results are in [`docs/quiet-fan-spec.md`](docs/quiet-fan-spec.md).
 
+## Also here: PlayTime sync
+
+[`playtime-sync/playtime_sync.py`](playtime-sync/playtime_sync.py) is a separate tool that doesn't need the fan project. It combines hours from the [PlayTime](https://github.com/0u73r-h34v3n/SDH-PlayTime) Decky plugin across several devices, so each one shows the same total.
+
+One always-on Linux machine (the hub) connects to each device over SSH and adds the sessions it's missing. Devices that are asleep catch up on a later run. Non-Steam games are matched by name, so use the same name on every device.
+
+> **Warning:** this writes to the plugin's database. Before the first run, back up `~/homebrew/data/SDH-PlayTime` on every device. It has only been tested with PlayTime 3.3.4, and it skips any device whose database version is different.
+
+You need Python 3 on every device, the plugin already used at least once on each, and SSH keys that let the hub log in without a password.
+
+1. On the hub, save the script as `~/.local/bin/playtime_sync.py`.
+
+2. Create `~/.local/share/playtime-sync/config.json`. Use your own 64-bit Steam ID and SSH hosts. An empty list means the hub itself; leave that line out if you don't play on it. If you list several hosts for a device, they're tried in order.
+
+   ```json
+   {
+     "steam_id": "<your 64-bit Steam ID>",
+     "devices": {
+       "hub": [],
+       "legion": ["<legion-host>"],
+       "other": ["<other-host>", "<backup-host>"]
+     }
+   }
+   ```
+
+3. Preview the changes, then run it for real:
+
+   ```bash
+   python3 ~/.local/bin/playtime_sync.py --dry-run
+   python3 ~/.local/bin/playtime_sync.py
+   ```
+
+4. To run it every 15 minutes, create these two files in `~/.config/systemd/user/`:
+
+   ```ini
+   # playtime-sync.service
+   [Unit]
+   Description=Combine PlayTime hours across devices
+   [Service]
+   Type=oneshot
+   ExecStart=/usr/bin/python3 %h/.local/bin/playtime_sync.py
+   ```
+
+   ```ini
+   # playtime-sync.timer
+   [Unit]
+   Description=Combine PlayTime hours every 15 minutes
+   [Timer]
+   OnBootSec=3min
+   OnUnitActiveSec=15min
+   [Install]
+   WantedBy=timers.target
+   ```
+
+   Then turn it on. The second command keeps it running when you're logged out:
+
+   ```bash
+   systemctl --user daemon-reload && systemctl --user enable --now playtime-sync.timer
+   loginctl enable-linger
+   ```
+
+Check on it with `journalctl --user -u playtime-sync`. To stop syncing, run `systemctl --user disable --now playtime-sync.timer`; hours already combined stay on each device.
+
+- New hours may not show on a device until Steam restarts.
+- Streaming from another device can count twice: once for the streaming app and once for the game.
+
 ## License
 
 [GPL-2.0](LICENSE)
